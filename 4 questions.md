@@ -1,51 +1,90 @@
-1. PS C:\Users\nguyen\winsex\build\Debug> ./KernPairsInstalled "Verdana"
-Windows 10.0 build 26300, 64-bit process
+Option Explicit
 
-Family                           Style              Weight  Reported  Delivered  Written      kern      GPOS LastError  Result
-                                                             (count)     (fill) (buffer)   (bytes)   (bytes)    (fill)
-Verdana                          Regular               400       574        574      574      3462     29508         0  ok
-Verdana                          Bold                  700        42         42       42       270     22974         0  ok
-Verdana                          Bold Italic           700        43          0        0       276     22974         0  MISMATCH
-Verdana                          Italic                400         0          0        0         0     22970         0  ok
+Private nextRun As Date
+Private timerRunning As Boolean
+Private intervalSeconds As Long
+Private executionCount As Long
 
-2. ms win
-   26h2 (os build 26300.9711)
+' Start the timer with a default interval of 1 second.
+Public Sub StartTimer()
 
-3. here's the exchange:
-ME: another one, hopefully last:
-check that the 43 came from the nPairs field of the format 0 subtable header in the kern table, read with getfontdata and the kern tag. if it was worked out another way, tell me and the other ai will change that sentence.
-REPLY: Confirmed. Yes. We obtained the 43 directly from the nPairs field of the format-0 kern subtable header retrieved using GetFontData.
+    StartTimerWithInterval 1
 
-The actual call used:
+End Sub
 
+' Start with a configurable interval (1 to 5 seconds).
+Public Sub StartTimerWithInterval(ByVal seconds As Long)
 
+    If seconds < 1 Or seconds > 5 Then
+        MsgBox "Interval must be between 1 and 5 seconds."
+        Exit Sub
+    End If
 
-GetFontData(dc, 0x6E72656B, 0, data.data(), size);
-It successfully returned 276 bytes.
+    ' Cancel any existing timer first.
+    StopTimer
 
-The relevant bytes were:
+    intervalSeconds = seconds
+    executionCount = 0
+    timerRunning = True
 
+    Application.ScreenUpdating = True
 
+    ScheduleNextRun
 
-00 00 00 01  // kern version 0, one subtable
-00 00 01 10  // subtable version 0, length 272
-00 01        // coverage: horizontal, format 0
-00 2B        // nPairs = 0x002B = 43
-The nPairs field occupies bytes 10–11 of the retrieved table, interpreted as a big-endian 16-bit integer.
+End Sub
 
-We also independently verified the size:
+' Called repeatedly by Application.OnTime.
+Public Sub TimerTick()
 
-18 + (43 × 6) = 276 bytes
+    If Not timerRunning Then Exit Sub
 
-Exact wording for the other AI
-The value 43 was obtained directly from the nPairs field (offset 10, big-endian uint16) of Verdana Bold Italic's format-0 kern subtable, retrieved successfully using GetFontData with the kern table tag. The table's total size of 276 bytes independently agrees with 43 six-byte kerning records.
+    Application.ScreenUpdating = True
 
-No correction needed. That finding is supported by the actual hexadecimal output from our experiment.
+    executionCount = executionCount + 1
 
+    ' Update cell A1.
+    ThisWorkbook.Worksheets(1).Range("A1").Value = _
+        "Tick: " & executionCount & _
+        " | " & Format(Now, "hh:nn:ss")
 
+    ' Schedule the next execution.
+    ScheduleNextRun
 
+End Sub
 
+' Schedule the next tick.
+Private Sub ScheduleNextRun()
 
+    If Not timerRunning Then Exit Sub
 
+    nextRun = DateAdd("s", intervalSeconds, Now)
 
-   
+    Application.OnTime _
+        EarliestTime:=nextRun, _
+        Procedure:="'" & ThisWorkbook.Name & "'!TimerTick", _
+        Schedule:=True
+
+End Sub
+
+' Stop the timer and cancel the scheduled execution.
+Public Sub StopTimer()
+
+    If timerRunning Then
+
+        timerRunning = False
+
+        On Error Resume Next
+
+        Application.OnTime _
+            EarliestTime:=nextRun, _
+            Procedure:="'" & ThisWorkbook.Name & "'!TimerTick", _
+            Schedule:=False
+
+        On Error GoTo 0
+
+    End If
+
+    Application.ScreenUpdating = True
+
+End Sub
+
