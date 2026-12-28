@@ -1,1 +1,202 @@
 
+# JobMemoryLimitTest — Code Map and Experiment Results
+
+## 1. Purpose
+
+This document describes the `JobMemoryLimitTest` console program and records the two observed runs supplied with it.
+
+The program tests a Windows Job Object configured with `JOB_OBJECT_LIMIT_PROCESS_MEMORY`. A child process repeatedly calls `VirtualAlloc` in fixed-size chunks. The parent receives Job Object completion-port messages and checks whether the `JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT` notification identifies the expected child PID.
+
+This is an experimental observation, not proof that completion-port notifications are guaranteed or lossless.
+
+## 2. Program flow
+
+1. The parent creates a Job Object.
+2. The parent creates an I/O completion port and associates it with the Job Object.
+3. The parent configures `JOB_OBJECT_LIMIT_PROCESS_MEMORY`.
+4. The parent starts a copy of itself as a child, initially suspended.
+5. The parent assigns the child to the Job Object and resumes it.
+6. The child repeatedly requests memory allocations using `VirtualAlloc`.
+7. The parent collects Job Object completion-port messages while the child runs.
+8. The child waits briefly, then exits.
+9. The parent collects exit-related notifications and prints a summary.
+
+## 3. Functions and types
+
+The descriptions below summarize the program's roles and interfaces. They are not substitutes for the source code's exact declarations.
+
+| Function / type | Inputs | Outputs / effects |
+|---|---|---|
+| `wmain` | Command-line arguments | Selects parent or child mode; parses the configured memory limit and allocation chunk size; returns the selected mode's exit code. |
+| `RunParent` | Process memory limit in bytes; allocation chunk size in bytes | Creates/configures the Job Object and completion port; launches and monitors the child; prints completion messages and an experiment summary; returns a status code. |
+| `RunChild` | Allocation chunk size in bytes | Repeatedly attempts `VirtualAlloc`; prints each attempt and its result; waits briefly after the allocation loop; exits with a status code. |
+| `ParseUnsigned` | Text argument | Parses an unsigned integer; reports success/failure and the parsed value through its outputs. |
+| `ParseMiB` | Text argument | Parses a MiB quantity and converts it to bytes; reports success/failure and the byte value. |
+| `ParseBytes` | Text argument | Parses a byte quantity; reports success/failure and the byte value. |
+| `GetExecutablePath` | Output buffer / capacity (as declared in source) | Retrieves the current executable path for launching the child copy. |
+| `Timestamp` | None | Returns a formatted timestamp string for log output. |
+| `PrintError` | Operation label and Win32 error code | Prints a diagnostic for a failed Win32 operation. |
+| `JobMessageName` | Job Object completion message ID | Returns a readable name for recognized message IDs. |
+| `MessageCarriesProcessId` | Job Object completion message ID | Indicates whether the completion packet's `lpOverlapped` field is interpreted by this program as a process ID. |
+| `UniqueHandle` | A Windows handle | Owns the handle and closes it when the wrapper is destroyed; supports safe handle cleanup. |
+| `TerminateChildOnFailure` | Child process handle and armed/disarmed state (as declared in source) | Ensures the child is terminated on an early parent-side failure while the guard remains armed. |
+
+### Important API observations
+
+- `CreateJobObject` creates the Job Object.
+- `CreateIoCompletionPort` creates the completion port.
+- `SetInformationJobObject` applies the process-memory limit.
+- `AssignProcessToJobObject` assigns the child to the Job Object.
+- `CreateProcess` starts the child suspended.
+- `ResumeThread` allows the child to run.
+- `GetQueuedCompletionStatus` retrieves completion-port packets.
+- `VirtualAlloc` performs the child's allocation attempts.
+- `GetExitCodeProcess` retrieves the child's exit code.
+
+## 4. Command-line interface
+
+The parent-mode invocation used in the supplied tests is:
+
+```powershell
+./JobMemoryLimitTest <limit-MiB> <chunk-MiB>
+```
+
+Examples:
+
+```powershell
+./JobMemoryLimitTest 64 4
+./JobMemoryLimitTest 128 8
+```
+
+The parent converts the MiB arguments to bytes. The child-mode invocation is internal: the parent launches the same executable with arguments that identify child mode and pass the allocation chunk size in bytes.
+
+## 5. Completion-port packet interpretation
+
+The program prints these fields for a received packet:
+
+| Field | Meaning in this experiment |
+|---|---|
+| `completion_key` | Application-selected key supplied when associating the Job Object with the completion port. Here it is `0x4a4f42`. |
+| `message_id` | Job Object message identifier delivered in `lpNumberOfBytesTransferred`. |
+| `message_name` | Readable name mapped from the message identifier. |
+| `lpOverlapped` | For the message types the program treats as PID-bearing, interpreted as the process ID. |
+| `reported_pid` | The interpreted PID, when applicable. |
+| `pid_matches_child` | Whether the reported PID equals the child PID known to the parent. |
+
+The experiment specifically checks whether the `JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT` packet reports the child PID expected by the parent.
+
+## 6. Observed results
+
+### Run A — 64 MiB limit, 4 MiB allocation chunks
+
+Command:
+
+```powershell
+./JobMemoryLimitTest 64 4
+```
+
+| Measurement | Observed result |
+|---|---:|
+| Configured process memory limit | 67,108,864 bytes (64 MiB) |
+| Allocation chunk | 4,194,304 bytes (4 MiB) |
+| Child PID | 7852 |
+| Successful allocations | 15 |
+| Total requested by successful allocations | 62,914,560 bytes (60 MiB) |
+| First failed attempt | Attempt 16 |
+| Failed request size | 4,194,304 bytes (4 MiB) |
+| `GetLastError` after failed `VirtualAlloc` | 1455 (`0x5AF`, `ERROR_COMMITMENT_LIMIT`) |
+| Memory-limit notification | Received |
+| Notification message ID | 9 (`JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT`) |
+| PID in notification | 7852 |
+| PID matched expected child PID | Yes |
+| Child exit code | 0 |
+
+The log also shows `JOB_OBJECT_MSG_NEW_PROCESS` (message ID 6), `JOB_OBJECT_MSG_EXIT_PROCESS` (message ID 7), and `JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO` (message ID 4).
+
+**Output-quality caveat:** the parent and child write to the same console concurrently. Their writes interleaved in this run, corrupting several lines around the 16th allocation and the completion packet. The values above are reconstructed from the readable fragments; the second run provides a clean reproduction of the same key behavior.
+
+### Run B — 128 MiB limit, 8 MiB allocation chunks
+
+Command:
+
+```powershell
+./JobMemoryLimitTest 128 8
+```
+
+| Measurement | Observed result |
+|---|---:|
+| Configured process memory limit | 134,217,728 bytes (128 MiB) |
+| Allocation chunk | 8,388,608 bytes (8 MiB) |
+| Child PID | 14252 |
+| Successful allocations | 15 |
+| Total requested by successful allocations | 125,829,120 bytes (120 MiB) |
+| First failed attempt | Attempt 16 |
+| Failed request size | 8,388,608 bytes (8 MiB) |
+| `GetLastError` after failed `VirtualAlloc` | 1455 (`0x5AF`, `ERROR_COMMITMENT_LIMIT`) |
+| Memory-limit notification | Received |
+| Notification message ID | 9 (`JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT`) |
+| PID in notification | 14252 |
+| PID matched expected child PID | Yes |
+| Child exit code | 0 |
+
+The parent also received:
+
+- `JOB_OBJECT_MSG_NEW_PROCESS` (message ID 6), with PID 14252.
+- `JOB_OBJECT_MSG_EXIT_PROCESS` (message ID 7), with PID 14252.
+- `JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO` (message ID 4).
+
+The output for this run is readable and shows the 16th allocation failing before the parent receives the process-memory-limit notification.
+
+## 7. Cross-run comparison
+
+| Result | Run A | Run B |
+|---|---:|---:|
+| Configured limit | 64 MiB | 128 MiB |
+| Chunk size | 4 MiB | 8 MiB |
+| Successful allocations | 15 | 15 |
+| Successful allocation total | 60 MiB | 120 MiB |
+| First failed allocation | 16th | 16th |
+| Failure error | 1455 | 1455 |
+| `JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT` received | Yes | Yes |
+| Notification PID matched child | Yes | Yes |
+
+### What these runs demonstrate
+
+For both tested configurations on the machine used for these runs:
+
+1. The child successfully completed 15 allocation requests.
+2. Its 16th allocation request failed with error 1455 (`ERROR_COMMITMENT_LIMIT`).
+3. The parent received `JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT`.
+4. The PID interpreted from the notification matched the child PID known to the parent.
+
+The second run is especially useful as a clean, readable example. The first run independently shows the same result, although its console output was interleaved.
+
+### What these runs do not establish
+
+- They do not establish that the notification is guaranteed to arrive in every execution.
+- They do not establish that completion-port delivery is lossless under stress or in all system conditions.
+- They do not establish that the configured limit is reached at exactly the sum of the successful allocation request sizes. The process already has memory usage, and Job Object accounting is not simply the sum of the `VirtualAlloc` request sizes printed by this test.
+- They do not identify behavior for nested jobs or competing limits in ancestor jobs.
+- They do not answer whether ETW or another documented mechanism provides stronger attribution on the customer's exact Windows build.
+- They do not establish behavior on Windows versions/builds other than the test environment.
+
+## 8. Interpretation notes
+
+- `GetLastError` is meaningful in these logs after `VirtualAlloc` fails. The value printed after a successful `VirtualAlloc` call is explicitly marked undefined and should not be used as evidence.
+- The child retains successful allocations until it exits, so the allocations accumulate during the test.
+- The child remains alive briefly after the allocation loop to give the parent time to receive notifications.
+- The completion key is selected by the application. It identifies the association chosen by the application, not inherently the Job Object that enforced a limit.
+- The notification PID match is an observed result from these two runs, not a guarantee of delivery or a general proof of attribution across nested jobs.
+- The short post-exit collection interval is an experimental convenience, not a mechanism for proving that no notifications were lost.
+
+## 9. Suggested next experiment
+
+Proceed to the separate active-process-limit test. That experiment should record:
+
+- the configured `JOB_OBJECT_LIMIT_ACTIVE_PROCESS` value;
+- the PID and process handle of the candidate process;
+- the result and `GetLastError` from the operation that attempts to add the candidate to the Job Object;
+- whether the candidate process remains alive or is terminated;
+- any `JOB_OBJECT_MSG_ACTIVE_PROCESS_LIMIT` notification and its packet fields.
+
+Keep the active-process-limit experiment separate from this memory-limit experiment so that the cause of each observed result remains clear.
