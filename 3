@@ -1,29 +1,141 @@
-safe to suggest in the ms qa answer the evidences lean towards the gdi?
-Yes, but I'd phrase it carefully. The evidence leans toward a problem in GDI's handling of certain fonts, not necessarily a defect in GDI itself.
+# Windows Job Objects: Nested Jobs and Competing Process-Memory Limits
 
-Here's why:
+## 1. Investigation objective
 
-The API receives valid-looking inputs. The minimal reproduction uses a proper HDC, selected HFONT, and sufficiently large buffer.
-The failure is font-dependent. Arial and Calibri work, while Verdana Bold Italic fails.
-The font data is accessible. GetFontData successfully retrieves Verdana Bold Italic's 276-byte kern table containing 43 records.
-GDI recognizes the records. GetKerningPairsW reports exactly 43, but retrieves none.
-The failure reaches the native GDI service. Your WinDbg investigation established that the 43-pair retrieval request returns zero at the syscall boundary.
-Suggested wording for Microsoft Q&A
-Option 1: Conservative (recommended)
+Investigate how Windows handles competing `JOB_OBJECT_LIMIT_PROCESS_MEMORY` limits in a nested Job Object hierarchy, specifically:
 
-I was able to reproduce the reported behavior using a substantially smaller C++ program. Further testing suggests that the issue may lie in how GDI handles kerning information for certain font faces, rather than in the application's buffer allocation or use of the documented two-call pattern. However, the underlying cause remains undetermined.
+- Whether the most restrictive process-memory limit in the hierarchy is enforced.
+- How `JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT` notifications are delivered when multiple jobs in the hierarchy have associated I/O completion ports.
+- Whether the completion-port key can reliably identify which Job Object enforced the limit.
 
-Option 2: Slightly stronger
+**Environment:** Windows 10 Pro 22H2 x64, build `19045.6466`.
 
-My independent testing suggests a possible GDI implementation or font-compatibility issue. In particular, GetKerningPairsW correctly reports 43 pairs for Verdana Bold Italic, matching the number of records in its accessible kern table, but returns zero when retrieving them, even with excess buffer capacity. This points toward a problem during GDI's processing or retrieval of kerning data, although it does not conclusively establish an implementation defect.
+**Implementation:** C++17, Win32 APIs, CMake.
 
-My recommendation
-Use Option 2 if you want to communicate the technical significance of your investigation.
+## 2. Experiment setup
 
-The crucial distinction is:
+The test creates:
 
-✅ Evidence points toward GDI's handling of font data.
-❌ Evidence proves GDI contains a bug.
-We have substantial evidence for the former, but not enough for the latter.
+- A parent Job Object with an associated I/O completion port.
+- A child Job Object with a separate associated I/O completion port.
+- A worker process, initially suspended, assigned to the parent and then the child Job Object.
+- A worker that repeatedly allocates and touches 1 MiB memory blocks using `VirtualAlloc` until allocation fails.
 
-The wording emphasizes the strongest findings without claiming a root cause that hasn't been established.
+Each Job Object has a different completion key:
+
+| Job Object | Completion key |
+|---|---|
+| Parent | `0x11110001` |
+| Child | `0x22220002` |
+
+The worker remains alive for approximately three seconds after allocation failure, allowing the parent to drain both completion ports.
+
+Two configurations were tested.
+
+## 3. Results
+
+### Configuration A: Child has the tighter limit
+
+| Setting | Limit |
+|---|---:|
+| Parent process-memory limit | 64 MiB |
+| Child process-memory limit | 32 MiB |
+
+Observed results:
+
+- Both Job Object assignments succeeded.
+- Both completion ports received `NEW_PROCESS` notifications with their respective completion keys.
+- The worker committed approximately 31 MiB before `VirtualAlloc` failed.
+- The allocation failure returned `GetLastError() = 1455` (`ERROR_COMMITMENT_LIMIT`).
+- The **child completion port** received `JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT` (message 9).
+- The notification used key `0x22220002`.
+- The parent completion port did not receive message 9.
+- Both completion ports received process-exit notifications.
+
+### Configuration B: Parent has the tighter limit
+
+| Setting | Limit |
+|---|---:|
+| Parent process-memory limit | 32 MiB |
+| Child process-memory limit | 64 MiB |
+
+Observed results:
+
+- Both Job Object assignments succeeded.
+- Both completion ports received `NEW_PROCESS` notifications with their respective completion keys.
+- The worker committed approximately 31 MiB before `VirtualAlloc` failed.
+- The allocation failure returned `GetLastError() = 1455` (`ERROR_COMMITMENT_LIMIT`).
+- The **parent completion port** received `JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT` (message 9).
+- The notification used key `0x11110001`.
+- The child completion port did not receive message 9.
+- Both completion ports received process-exit notifications.
+
+### Results summary
+
+| Observation | Configuration A | Configuration B |
+|---|---|---|
+| Tighter limit | Child | Parent |
+| Approximate committed memory | 31 MiB | 31 MiB |
+| Allocation failure | Error 1455 | Error 1455 |
+| Port receiving message 9 | Child | Parent |
+| Notification key | `0x22220002` | `0x11110001` |
+| Other port received message 9 | No | No |
+
+An additional sanity check ran the worker outside the nested Job Object setup. It successfully allocated 256 MiB, supporting the conclusion that the allocation restriction in the two experiments came from the Job Object limits rather than an immediately encountered system-wide commitment limit.
+
+## 4. Relevant Microsoft documentation
+
+The relevant Microsoft Learn documentation establishes the following:
+
+1. **Nested Jobs:** A process can belong to a hierarchy of nested Job Objects. Applicable limits can be inherited through the hierarchy, and the effective process-memory limit is the most restrictive applicable limit.
+
+2. **Process-memory limit:** `JOB_OBJECT_LIMIT_PROCESS_MEMORY` limits the committed memory of an individual process. When the process attempts to exceed the limit, the allocation fails. An associated completion port can receive `JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT`.
+
+3. **Nested-job notification routing:** Microsoft documents that a notification is sent to every I/O completion port associated with any Job Object in the parent chain of the Job Object that triggered the notification.
+
+4. **Notification delivery reliability:** Microsoft also documents that ordinary Job Object completion-port notifications are not guaranteed to be delivered. The documented exception concerns limits configured through `JobObjectNotificationLimitInformation`.
+
+Relevant Microsoft Learn references:
+
+- [Nested Jobs](https://learn.microsoft.com/en-us/windows/win32/procthread/nested-jobs)
+- [Job Objects](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)
+- [JOBOBJECT_BASIC_LIMIT_INFORMATION](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_basic_limit_information)
+- [JOBOBJECT_ASSOCIATE_COMPLETION_PORT](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_associate_completion_port)
+
+## 5. Interpretation and limitations
+
+The allocation results are consistent with the documented behavior: the tighter process-memory limit is enforced in either configuration.
+
+The notification results are less conclusive.
+
+In Configuration A, only the child completion port received message 9. In Configuration B, only the parent completion port received it.
+
+It would be tempting to conclude that the notification is delivered only to the Job Object whose limit was enforced. However, that conclusion is not established by these experiments.
+
+There is an important discrepancy between that apparent pattern and the documented nested-job notification-routing behavior, which describes notification delivery to every associated completion port in the parent chain.
+
+Microsoft also explicitly states that ordinary completion-port notifications are not guaranteed. Therefore, the absence of a notification from one port cannot establish that the port was not supposed to receive it.
+
+The completion key identifies the application-supplied key associated with the port through which a message was received. The current experiments do not establish that this key can reliably identify the Job Object responsible for enforcing the limit.
+
+## 6. Why the investigation stopped here
+
+Further testing could involve repeating both configurations multiple times, potentially across different environments, to determine whether the observed notification pattern is reproducible.
+
+However, this would only provide additional empirical observations. It would not remove the fundamental limitation that Microsoft does not guarantee delivery of these ordinary completion-port notifications.
+
+The need to perform repeated runs and environment comparisons merely to establish whether an observed notification pattern is reproducible highlights the uncertainty surrounding its use as a dependable application-level mechanism.
+
+At this stage, continuing to expand the experiment risks producing an increasingly large collection of observations without establishing a supported behavioral contract.
+
+For a customer who needs a definitive answer about notification routing, enforcement attribution, or expected OS behavior, escalation to **Microsoft Windows Developer Support** is therefore reasonable. Microsoft engineering support is better positioned to investigate implementation-level behavior and clarify whether the observed results are expected.
+
+## 7. Current conclusion
+
+- The most restrictive applicable process-memory limit is enforced in the tested nested-job configurations.
+- Both configurations produced `ERROR_COMMITMENT_LIMIT` after approximately 31 MiB of committed allocations.
+- The completion port receiving `JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT` differed between the two configurations.
+- The experiments do not establish deterministic notification routing or reliable enforcement attribution through completion keys.
+- Ordinary completion-port notification delivery is explicitly documented as not guaranteed.
+- We should not recommend using these notifications as a guaranteed mechanism for identifying which nested Job Object enforced a resource limit.
+- For a definitive implementation-level explanation, refer the customer to Microsoft Windows Developer Support.
