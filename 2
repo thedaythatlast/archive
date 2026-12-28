@@ -1,148 +1,175 @@
-#include <Windows.h>
-#include <cstdio>
+# Experiment 2: Job Object Active Process Limit Behavior
 
-static void TestWrite(
-    HANDLE process,
-    const char* label,
-    void* destination,
-    BYTE value)
-{
-    SIZE_T written = 0;
-    SetLastError(ERROR_SUCCESS);
+## 1. Objective
 
-    BOOL ok = WriteProcessMemory(
-        process,
-        destination,
-        &value,
-        sizeof(value),
-        &written);
+Investigate what happens when a process is assigned to a Windows Job Object after the job has reached its `JOB_OBJECT_LIMIT_ACTIVE_PROCESS` limit.
 
-    DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+In particular, verify whether Windows terminates the process rejected by `AssignProcessToJobObject`, as documented by Microsoft.
 
-    std::printf(
-        "%-30s ok=%d  written=%zu  error=%lu  value=0x%02X\n",
-        label,
-        ok,
-        written,
-        error,
-        *static_cast<BYTE*>(destination));
-}
+## 2. Test Environment
 
-int main()
-{
-    constexpr SIZE_T regionSize = 4096;
+| Property | Value |
+|---|---|
+| OS | Windows 10 Pro 22H2 |
+| OS Build | 19045.6466 |
+| Architecture | x64 |
+| Language | C++ |
+| Standard | C++17 |
+| Build system | CMake |
+| API under test | `AssignProcessToJobObject` |
+| Job limit | `JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 1` |
 
-    BYTE* readWrite = static_cast<BYTE*>(
-        VirtualAlloc(
-            nullptr,
-            regionSize,
-            MEM_RESERVE | MEM_COMMIT,
-            PAGE_READWRITE));
+## 3. Test Setup
 
-    BYTE* readOnly = static_cast<BYTE*>(
-        VirtualAlloc(
-            nullptr,
-            regionSize,
-            MEM_RESERVE | MEM_COMMIT,
-            PAGE_READWRITE));
+The experiment uses a Job Object associated with an I/O completion port.
 
-    BYTE* executeRead = static_cast<BYTE*>(
-        VirtualAlloc(
-            nullptr,
-            regionSize,
-            MEM_RESERVE | MEM_COMMIT,
-            PAGE_READWRITE));
+The procedure is:
 
-    if (!readWrite || !readOnly || !executeRead) {
-        std::printf("VirtualAlloc failed: %lu\n", GetLastError());
-        return 1;
-    }
+1. Create a Job Object.
+2. Configure `JOB_OBJECT_LIMIT_ACTIVE_PROCESS` with a limit of 1.
+3. Associate the Job Object with an I/O completion port.
+4. Create the first child process.
+5. Assign the first child to the Job Object and resume it.
+6. Create a second child process.
+7. Attempt to assign the second child to the same Job Object.
+8. Observe the assignment result, process state, job membership, accounting information, and completion-port notifications.
+9. Terminate the rejected child explicitly during cleanup if it remains alive.
 
-    // Initialize them while they are writable.
-    readWrite[0]   = 0x11;
-    readOnly[0]    = 0x22;
-    executeRead[0] = 0x33;
+The experiment was performed with both suspended and running second-child processes.
 
-    DWORD oldProtection;
+## 4. Observed Results
 
-    if (!VirtualProtect(
-            readOnly,
-            regionSize,
-            PAGE_READONLY,
-            &oldProtection)) {
-        std::printf("VirtualProtect(PAGE_READONLY) failed: %lu\n",
-                    GetLastError());
-        return 1;
-    }
+### 4.1 Assignment Result
 
-    if (!VirtualProtect(
-            executeRead,
-            regionSize,
-            PAGE_EXECUTE_READ,
-            &oldProtection)) {
-        std::printf("VirtualProtect(PAGE_EXECUTE_READ) failed: %lu\n",
-                    GetLastError());
-        return 1;
-    }
+The first child was successfully assigned to the Job Object.
 
-    /*
-        Important: this is a real handle to the current process with only
-        PROCESS_VM_WRITE. PROCESS_VM_OPERATION is deliberately omitted.
-    */
-    HANDLE writeOnlyHandle = OpenProcess(
-        PROCESS_VM_WRITE,
-        FALSE,
-        GetCurrentProcessId());
+The second child's assignment consistently failed:
 
-    if (!writeOnlyHandle) {
-        std::printf("OpenProcess failed: %lu\n", GetLastError());
-        return 1;
-    }
+```text
+AssignProcessToJobObject returned FALSE
+GetLastError() = 1816
+```
 
-    std::puts("Handle: PROCESS_VM_WRITE only");
-    TestWrite(writeOnlyHandle, "PAGE_READWRITE",    readWrite,   0xAA);
-    TestWrite(writeOnlyHandle, "PAGE_READONLY",     readOnly,    0xBB);
-    TestWrite(writeOnlyHandle, "PAGE_EXECUTE_READ", executeRead, 0xCC);
+Error 1816 is `ERROR_NOT_ENOUGH_QUOTA`.
 
-    CloseHandle(writeOnlyHandle);
+### 4.2 Rejected Process State
 
-    /*
-        Control run: same addresses, but now include
-        PROCESS_VM_OPERATION.
-    */
-    HANDLE operationHandle = OpenProcess(
-        PROCESS_VM_WRITE | PROCESS_VM_OPERATION,
-        FALSE,
-        GetCurrentProcessId());
+The second child remained alive after the failed assignment.
 
-    if (!operationHandle) {
-        std::printf("Second OpenProcess failed: %lu\n", GetLastError());
-        return 1;
-    }
+This was observed using:
 
-    std::puts("\nHandle: PROCESS_VM_WRITE | PROCESS_VM_OPERATION");
-    TestWrite(operationHandle, "PAGE_READWRITE",    readWrite,   0xA1);
-    TestWrite(operationHandle, "PAGE_READONLY",     readOnly,    0xB1);
-    TestWrite(operationHandle, "PAGE_EXECUTE_READ", executeRead, 0xC1);
+```cpp
+WaitForSingleObject(second.process.get(), 0)
+```
 
-    CloseHandle(operationHandle);
+The result indicated that the process was still running.
 
-    VirtualFree(readWrite,   0, MEM_RELEASE);
-    VirtualFree(readOnly,    0, MEM_RELEASE);
-    VirtualFree(executeRead, 0, MEM_RELEASE);
-}
+This behavior occurred whether the second child was created suspended or allowed to execute before assignment.
 
+### 4.3 Job Membership
 
-PS C:\Users\nguyen\repro2\build\Debug> ./repro
-Handle: PROCESS_VM_WRITE only
-PAGE_READWRITE                 ok=0  written=0  error=5  value=0x11
-PAGE_READONLY                  ok=0  written=0  error=5  value=0x22
-PAGE_EXECUTE_READ              ok=0  written=0  error=5  value=0x33
+Immediately after the failed assignment:
 
+```text
+SECOND CHILD JOB MEMBERSHIP: FALSE
+JOB ACCOUNTING: ActiveProcesses=1
+```
 
-Handle: PROCESS_VM_WRITE | PROCESS_VM_OPERATION
-PAGE_READWRITE                 ok=1  written=1  error=0  value=0xA1
-PAGE_READONLY                  ok=0  written=0  error=998  value=0x22
-PAGE_EXECUTE_READ              ok=1  written=1  error=0  value=0xC1
-PS C:\Users\nguyen\repro2\build\Debug>
+`IsProcessInJob` confirmed that the second child was not a member of the target Job Object.
 
+`QueryInformationJobObject` reported one active process, corresponding to the first child.
+
+### 4.4 Completion Port Notifications
+
+The following notifications were observed:
+
+| Message | Value | Observed meaning |
+|---|---:|---|
+| `JOB_OBJECT_MSG_NEW_PROCESS` | 6 | First child added to the job |
+| `JOB_OBJECT_MSG_ACTIVE_PROCESS_LIMIT` | 3 | Active process limit reached/exceeded |
+| `JOB_OBJECT_MSG_EXIT_PROCESS` | 7 | First child exited |
+| `JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO` | 4 | Job has no active processes |
+
+The `JOB_OBJECT_MSG_ACTIVE_PROCESS_LIMIT` notification was observed after the second child's assignment failed.
+
+For this message, `lpOverlapped` was `NULL`.
+
+Note: Microsoft documents that ordinary Job Object completion-port notifications are not guaranteed to be delivered in every circumstance.
+
+### 4.5 Cleanup
+
+Because the rejected child remained alive, the parent explicitly terminated it:
+
+```cpp
+TerminateProcess(second.process.get(), 0xDEAD);
+```
+
+The resulting exit code was:
+
+```text
+57005
+```
+
+This is decimal representation of `0xDEAD`, confirming the explicit cleanup operation.
+
+## 5. Documentation Discrepancy
+
+Microsoft Learn documents the following behavior for `AssignProcessToJobObject`:
+
+> If the job has an active process limit, and the limit would be exceeded by associating this process, AssignProcessToJobObject fails, and the specified process is terminated.
+
+Documentation:
+
+https://learn.microsoft.com/en-us/windows/desktop/api/jobapi2/nf-jobapi2-assignprocesstojobobject
+
+However, the observed behavior differs:
+
+| Observation | Documented expectation | Actual result |
+|---|---|---|
+| Assignment exceeds active process limit | Assignment fails | Assignment fails |
+| Rejected process state | Process is terminated | Process remains alive |
+| Job membership | Not added | Not added |
+| Job active process count | Limit remains respected | 1 |
+| Error code | Failure | `ERROR_NOT_ENOUGH_QUOTA` (1816) |
+
+## 6. Conclusion
+
+On Windows 10 Pro 22H2, build 19045.6466, attempting to assign a second process to a Job Object with an active process limit of 1 consistently produces:
+
+- `AssignProcessToJobObject` returns `FALSE`.
+- `GetLastError()` returns `ERROR_NOT_ENOUGH_QUOTA` (1816).
+- `JOB_OBJECT_MSG_ACTIVE_PROCESS_LIMIT` is observed through the completion port.
+- The rejected process remains alive.
+- `IsProcessInJob` reports that the rejected process is not in the target job.
+- Job accounting reports only one active process.
+
+The rejected process must be terminated separately if the application requires that behavior.
+
+**The central finding is a reproducible discrepancy between the documented termination behavior and the behavior observed on this Windows configuration.**
+
+This experiment does not establish whether the behavior is specific to this Windows build or whether it occurs on other Windows versions.
+
+## 7. Open Questions
+
+1. Is the documented termination behavior outdated or incorrect?
+2. Is the observed behavior specific to Windows 10 build 19045?
+3. Is there an undocumented condition that explains why the rejected process remains alive?
+4. Does the same behavior occur on newer Windows builds?
+
+## 8. Relevant Microsoft Documentation
+
+- [AssignProcessToJobObject](https://learn.microsoft.com/en-us/windows/desktop/api/jobapi2/nf-jobapi2-assignprocesstojobobject)
+- [JOBOBJECT_ASSOCIATE_COMPLETION_PORT](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_associate_completion_port)
+- [Job Objects](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)
+- [JOBOBJECT_BASIC_ACCOUNTING_INFORMATION](https://learn.microsoft.com/en-us/windows/desktop/api/winnt/ns-winnt-jobobject_basic_accounting_information)
+
+## 9. Reproduction Materials
+
+Attach the following when sharing this report:
+
+- Complete C++ source code.
+- `CMakeLists.txt`.
+- Full console output from the experiments.
+- Windows version and build information.
+
+The source code and logs should be treated as the authoritative reproduction record.
