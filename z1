@@ -1,0 +1,269 @@
+# Windows CryptoAPI / WinVerifyTrust revocation investigation --- handoff notes
+
+**Date:** 2026-12-31\
+**Purpose:** Current evidence and open questions for continuing the
+Microsoft Q&A investigation.\
+**Important:** This is a handoff of the work completed in this session.
+It does not claim to reproduce Zack's original test environment or to
+have the CRL files he used.
+
+## 1. Customer scenario
+
+The customer reports that on Windows 11 x64, a standard-user process
+calls `WinVerifyTrust` with:
+
+-   `WINTRUST_ACTION_GENERIC_VERIFY_V2`
+-   `WTD_REVOKE_WHOLECHAIN`
+-   `dwProvFlags = 0x1080`
+    (`WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT | WTD_CACHE_ONLY_URL_RETRIEVAL`)
+
+The call returns success (`0`), while the signer and timestamp-signer
+chains report:
+
+-   `CERT_TRUST_REVOCATION_STATUS_UNKNOWN`
+-   `CERT_TRUST_IS_OFFLINE`
+-   Combined chain mask: `0x01000040`
+
+A separate cache-only `CertGetCertificateChain` call reportedly returns
+`CRYPT_E_REVOCATION_OFFLINE` for all five non-root certificates.
+
+The customer's follow-up asks whether exact CRLs supplied through an
+in-memory store were actually used, how rebuilt chains were matched to
+the original V2 signer and timestamp paths, and how certificate/CRL
+validity times should be interpreted.
+
+## 2. Existing investigation context from the thread
+
+The original moderator, Zack Nguyen, reported testing on Windows 11 Pro
+x64 build 26200. His reported results included:
+
+-   V2 `WinVerifyTrust` returned `0`, while signer and timestamp chain
+    masks still contained `0x01000040`.
+-   The non-root certificates had `dwRevocationResult = 0x80092013`
+    (`CRYPT_E_REVOCATION_OFFLINE`).
+-   He tested `CertVerifyRevocation` with
+    `CERT_REVOCATION_PARA.hCrlStore`, `CertGetCertificateChain` with a
+    custom chain engine and additional memory store, and
+    `WINTRUST_ACTION_GENERIC_CHAIN_VERIFY` with a custom policy
+    callback.
+-   Those alternative routes succeeded when the relevant CRLs were
+    supplied through an in-memory store.
+-   His V2 test did not show a change when using the memory CRLs. He
+    noted that V2 `WINTRUST_DATA` has no documented CRL-store input;
+    `CERT_REVOCATION_PARA.hCrlStore` belongs to `CertVerifyRevocation`.
+-   He also observed local WinTrust policy settings containing
+    offline-acceptance flags. He did not establish that those settings
+    caused the customer's result.
+
+These are Zack's reported results, not tests independently repeated in
+this session.
+
+## 3. Local reproduction completed in this session
+
+### Test executable
+
+A native C++ diagnostic program was built with MSVC/CMake. The current
+files are:
+
+-   `main.cpp`
+-   `CMakeLists.txt`
+
+The program calls V2 `WinVerifyTrust`, extracts the provider signer and
+timestamp-signer information, prints chain and per-element status,
+hashes certificates and CRLs with SHA-256, and rebuilds chains using a
+custom chain engine and an additional CRL store.
+
+The program was run against:
+
+``` powershell
+C:\Program Files\Git\cmd\git.exe
+```
+
+This file has a valid embedded Authenticode signature. An earlier
+attempt against Windows PowerShell returned `0x800B0100`
+(`TRUST_E_NOSIGNATURE`); that was not a useful target for this test and
+should not be treated as evidence about revocation.
+
+### V2 WinVerifyTrust result
+
+On the Git executable:
+
+-   `WinVerifyTrust` returned `0x00000000`.
+-   The original V2 signer chain had mask `0x01000040`.
+-   The original V2 timestamp-signer chain had mask `0x00000000`.
+-   The signer chain had four certificates; the timestamp chain had
+    three.
+-   The signer leaf and its issuing intermediate reported
+    `dwRevocationResult = 0x80092013` (`CRYPT_E_REVOCATION_OFFLINE`).
+-   The timestamp chain elements reported no revocation error in this
+    run.
+
+This independently demonstrates that a successful V2 policy result
+(`WinVerifyTrust == 0`) must not be presented as proof that revocation
+was conclusively checked for every non-root certificate. In this run,
+the signer chain still carried revocation-unknown/offline status.
+
+### Original versus rebuilt certificate paths
+
+The program compared the ordered SHA-256 certificate fingerprints from
+the original V2 provider chains with those from the chains rebuilt using
+`CertGetCertificateChain`.
+
+Result:
+
+-   Signer path: **4 of 4 ordered certificate fingerprints matched**.
+-   Timestamp path: **3 of 3 ordered certificate fingerprints matched**.
+
+This establishes that the rebuilt paths contain the same certificates in
+the same order for this test file.
+
+It does **not**, by itself, establish full chain-policy equivalence. In
+particular, the current rebuild code does not yet explicitly configure
+the same requested EKU/application usage as the original V2 path. The
+diagnostic prints usage information, but the rebuild's `CERT_CHAIN_PARA`
+is not yet restricted to the corresponding signer or timestamp usage.
+
+### CRL information and provenance
+
+The output showed cached CRL contexts for some chain elements, including
+CRL issuer, `ThisUpdate`, `NextUpdate`, encoded size, and SHA-256 hash.
+
+Examples observed:
+
+-   A CRL issued by Microsoft Identity Verification Root CA 2020:
+    -   `ThisUpdate`: 2026-10-03 18:26:25 UTC
+    -   `NextUpdate`: 2027-01-02 06:46:25 UTC
+    -   SHA-256:
+        `1e3cc328ee13b0d733125e0350857f4cdbccb87852b9d58fc66d7f4915530b41`
+-   A CRL issued by Microsoft Public RSA Timestamping CA 2020:
+    -   `ThisUpdate`: 2026-10-08 18:20:08 UTC
+    -   `NextUpdate`: 2027-01-08 06:40:08 UTC
+    -   SHA-256:
+        `b24e0075ce5563850248c57ddb307121155468cd9f3ea7d7b517ea2fc6d509a4`
+
+The program printed `DIFFERENT OR NOT SUPPLIED` for exact-byte
+comparison because this run was invoked **without any CRL file
+arguments**. The supplied-CRL comparison list was therefore empty.
+
+**Do not interpret that output as proof that Windows selected a
+different CRL.** It only means no supplied CRL was available for
+comparison. The observed CRL contexts may have come from the local
+cache/store.
+
+The current run has therefore **not** answered the customer's
+exact-provenance question.
+
+### Rebuilt timestamp chain status
+
+The rebuilt timestamp chain had a chain error mask of `0x1`
+(`CERT_TRUST_IS_NOT_TIME_VALID`), even though its ordered certificate
+fingerprints matched the original V2 timestamp chain, whose reported
+chain mask was zero.
+
+This discrepancy is unresolved. Do not claim the rebuilt timestamp chain
+is equivalent in status to the original V2 chain. The current code uses
+`CERT_CHAIN_TIMESTAMP_TIME` for the timestamp rebuild and passes the
+provider's `sftVerifyAsOf` value. Certificate validity dates and the
+effect of the timestamp flag need to be inspected before drawing a
+conclusion.
+
+## 4. Time semantics from Microsoft documentation
+
+The Microsoft Learn documentation for `CertGetCertificateChain`
+distinguishes the chain verification time from CRL freshness:
+
+-   The `pTime` argument controls the time used for certificate-chain
+    validation.
+-   CRLs themselves must be valid at the current time; setting a
+    historical chain verification time does not make an expired CRL
+    current.
+-   `CERT_CHAIN_TIMESTAMP_TIME` is a special timestamp mode. It uses the
+    timestamp time for checking the end certificate's validity, while
+    CA/root certificate validity is checked against current time. The
+    documentation also describes a current-time check for whether the
+    end certificate remains time-valid.
+
+In the local run:
+
+-   Provider `sftVerifyAsOf`: `2026-08-20 15:57:34 UTC`.
+-   Current UTC at test time: `2026-12-31 09:23:47 UTC`.
+
+The CRL `ThisUpdate`/`NextUpdate` interval should therefore be evaluated
+against current UTC, while the relevant certificate revocation
+determination may be evaluated at the chain's requested verification
+time. These are different time questions.
+
+## 5. Current code limitations / items not yet established
+
+1.  **Exact CRL provenance is untested.** No CRL files were passed to
+    the program, so the byte-for-byte comparison did not compare any
+    supplied CRLs.
+2.  **The original V2 and rebuilt certificate paths match by ordered
+    SHA-256 fingerprint**, but the rebuild has not yet been configured
+    to request the same signer/timestamp EKUs explicitly.
+3.  **Timestamp-chain status mismatch is unresolved.** The rebuilt
+    timestamp chain reports `CERT_TRUST_IS_NOT_TIME_VALID` while the
+    original V2 timestamp chain does not.
+4.  The current signer extraction assumes a legacy countersignature path
+    for the timestamp signer. It does not yet establish correct
+    extraction for an RFC 3161 timestamp.
+5.  The current local test is against `git.exe`, not the customer's
+    signed executable or Zack's original test file. It is useful
+    independent evidence, but it does not reproduce the customer's exact
+    certificate paths or CRL set.
+6.  The current program reports chain/CRL data, but it does not yet
+    print the signer certificate's CRL Distribution Point URLs or the
+    certificates' `NotBefore`/`NotAfter` values.
+
+## 6. Immediate next steps
+
+The next local step already identified is to export the Git signer
+certificate and inspect its CRL Distribution Points:
+
+``` powershell
+$sig = Get-AuthenticodeSignature "C:\Program Files\Git\cmd\git.exe"
+
+Export-Certificate `
+    -Cert $sig.SignerCertificate `
+    -FilePath "$PWD\git-signer.cer" `
+    -Type CERT
+
+certutil -dump "$PWD\git-signer.cer"
+```
+
+Inspect the `CRL Distribution Points` section. Then obtain the issuer
+CRLs for the non-root certificates in the signer and timestamp paths,
+load the DER CRLs into the program's memory store, and rerun the
+diagnostic with the CRL file paths as arguments.
+
+For a valid provenance test, the output must show that the CRL context
+returned in `pRevocationInfo->pCrlInfo` is byte-for-byte identical to
+one of the CRLs explicitly supplied to the memory store. A matching
+issuer name alone is not sufficient.
+
+Also add certificate `NotBefore` and `NotAfter` output and resolve the
+timestamp rebuild's `0x1` status before claiming timestamp-chain
+equivalence beyond the ordered certificate path.
+
+## 7. Safe conclusions for the Q&A response at this stage
+
+Supported by the local reproduction:
+
+-   A zero return from V2 `WinVerifyTrust` does not, by itself,
+    establish that every non-root certificate had a conclusive
+    revocation result. The local run returned zero while the signer
+    chain still reported `0x01000040` and `CRYPT_E_REVOCATION_OFFLINE`
+    on two elements.
+-   For the Git test file, the rebuilt signer and timestamp paths
+    matched the original V2 paths by ordered certificate SHA-256
+    fingerprints.
+-   The local test has not yet proven exact CRL provenance because no
+    CRLs were supplied to the program.
+-   The local test has not yet established full policy equivalence
+    because requested usage and the timestamp-chain status discrepancy
+    remain unresolved.
+
+Avoid stating that the exact supplied CRLs were used, that the rebuilt
+timestamp chain is fully equivalent, or that the customer's specific
+behavior has been reproduced. Those points are not established by the
+current evidence.
